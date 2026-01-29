@@ -6,6 +6,20 @@
 ## Overview
 This project recommends play concepts based on game situation, opponent context, and model-based outcomes specifically tailored for the San Francisco 49ers offensive philosophy. It is designed to surface the best call and explain why it wins, incorporating the 49ers' zone-blocking scheme, play-action concepts, and Kyle Shanahan's offensive system.
 
+## Tech Stack (Core 5)
+1. **Python** — core runtime and orchestration layer
+2. **PostgreSQL** — structured analytics store for game situations, outcomes, and features
+3. **Redis** — low-latency caching for recommendation lookups and session state
+4. **LangChain** — LLM orchestration for enhanced play reasoning
+5. **Amazon S3** — artifact storage for recommendation logs
+
+### Extended/Optional Stack (for advanced deployments)
+- **Modeling**: XGBoost, LightGBM, CatBoost, TensorFlow, PyTorch (advanced experiments)
+- **Data/BI**: pandas, NumPy, Plotly, Matplotlib, Seaborn
+- **App/UI**: Streamlit
+- **MLOps/Infra**: Docker, AWS (S3), MLflow, Kafka
+- **Monitoring**: Prometheus, OpenTelemetry, Structlog
+
 ## How It Works
 The engine uses two core models:
 1. **Success Probability Model**: Predicts play success based on 49ers historical performance
@@ -34,6 +48,13 @@ A policy layer blends these scores based on:
 pip install -r requirements.txt
 python setup.py
 ```
+
+### Integrations (Redis/PostgreSQL/AWS/LangChain)
+This codebase includes Redis caching, PostgreSQL logging, and S3 artifact uploads, activated via environment variables:
+- `REDIS_URL` (e.g., `redis://localhost:6379`) for caching recommendations
+- `DATABASE_URL` (e.g., `postgresql://user:pass@localhost:5432/niners_analytics`) for analytics logging
+- `AWS_S3_BUCKET` for storing recommendation artifacts
+- `LLM_PROVIDER=openai` and `LLM_MODEL=gpt-4o-mini` for LangChain-enhanced reasoning
 
 ## Usage
 ```python

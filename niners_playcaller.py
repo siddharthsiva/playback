@@ -6,9 +6,41 @@ Advanced Analytics & Play Recommendations
 import numpy as np
 import pandas as pd
 from typing import Dict, List, Tuple, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 from enum import Enum
 import logging
+import os
+import json
+from datetime import datetime
+
+# Optional integrations
+try:
+    import redis
+except ImportError:
+    redis = None
+
+try:
+    from sqlalchemy import create_engine, text
+except ImportError:
+    create_engine = None
+    text = None
+
+try:
+    import boto3
+except ImportError:
+    boto3 = None
+
+try:
+    from langchain_core.prompts import PromptTemplate
+    from langchain_core.output_parsers import StrOutputParser
+except ImportError:
+    PromptTemplate = None
+    StrOutputParser = None
+
+try:
+    from langchain_openai import ChatOpenAI
+except ImportError:
+    ChatOpenAI = None
 
 class PlayType(Enum):
     """Play type classifications"""
@@ -74,6 +106,7 @@ class NinersPlaycallEngine:
         self.logger = logging.getLogger(__name__)
         self.setup_models()
         self.load_historical_data()
+        self._setup_integrations()
         
     def setup_models(self):
         """Initialize predictive models"""
@@ -116,6 +149,11 @@ class NinersPlaycallEngine:
             PlayRecommendation with optimal play and analytics
         """
         
+        cache_key = self._build_cache_key(situation, opponent_defense)
+        cached = self._get_cached_recommendation(cache_key)
+        if cached:
+            return cached
+
         # Calculate success probabilities for all play types
         play_scores = self._evaluate_all_plays(situation, opponent_defense)
         
@@ -138,6 +176,10 @@ class NinersPlaycallEngine:
             reasoning=self._generate_reasoning(best_play_type, situation),
             alternative_plays=self._get_alternatives(adjusted_scores, best_play_type)
         )
+
+        self._cache_recommendation(cache_key, recommendation)
+        self._log_recommendation(recommendation, situation)
+        self._upload_recommendation(recommendation, situation)
         
         return recommendation
     
@@ -369,7 +411,195 @@ class NinersPlaycallEngine:
         if play_type in play_reasoning:
             reasons.append(play_reasoning[play_type])
         
-        return " | ".join(reasons)
+        base_reasoning = " | ".join(reasons)
+        return self._enhance_reasoning_with_llm(base_reasoning, play_type, situation)
+
+    def _setup_integrations(self) -> None:
+        """Initialize optional integrations (Redis, Postgres, S3, LangChain)."""
+        self.redis_client = None
+        self.db_engine = None
+        self.s3_client = None
+        self.langchain_chain = None
+        self.s3_bucket = os.getenv("AWS_S3_BUCKET")
+
+        # Redis cache
+        redis_url = os.getenv("REDIS_URL")
+        if redis and redis_url:
+            try:
+                self.redis_client = redis.Redis.from_url(redis_url)
+                self.redis_client.ping()
+                self.logger.info("Redis cache enabled")
+            except Exception as exc:
+                self.logger.warning(f"Redis disabled: {exc}")
+                self.redis_client = None
+
+        # PostgreSQL analytics logging
+        db_url = os.getenv("DATABASE_URL")
+        if create_engine and db_url:
+            try:
+                self.db_engine = create_engine(db_url, pool_pre_ping=True)
+                self.logger.info("PostgreSQL logging enabled")
+            except Exception as exc:
+                self.logger.warning(f"PostgreSQL disabled: {exc}")
+                self.db_engine = None
+
+        # AWS S3 artifact logging
+        if boto3 and self.s3_bucket:
+            try:
+                self.s3_client = boto3.client("s3")
+                self.logger.info("AWS S3 logging enabled")
+            except Exception as exc:
+                self.logger.warning(f"S3 disabled: {exc}")
+                self.s3_client = None
+
+        # LangChain reasoning
+        provider = os.getenv("LLM_PROVIDER", "").lower()
+        if PromptTemplate and StrOutputParser and ChatOpenAI and provider == "openai":
+            try:
+                prompt = PromptTemplate.from_template(
+                    """You are a football analytics assistant.\n"
+                    "Play Type: {play_type}\n"
+                    "Situation: {situation}\n"
+                    "Base Reasoning: {base_reasoning}\n\n"
+                    "Rewrite the reasoning in an executive analytics tone with one extra insight."
+                    """
+                )
+                llm = ChatOpenAI(
+                    model=os.getenv("LLM_MODEL", "gpt-4o-mini"),
+                    temperature=0.2
+                )
+                self.langchain_chain = prompt | llm | StrOutputParser()
+                self.logger.info("LangChain reasoning enabled")
+            except Exception as exc:
+                self.logger.warning(f"LangChain disabled: {exc}")
+                self.langchain_chain = None
+
+    def _build_cache_key(self, situation: GameSituation, opponent_defense: Optional[Dict]) -> str:
+        payload = {
+            "down": situation.down,
+            "distance": situation.distance,
+            "field_position": situation.field_position,
+            "time_remaining": situation.time_remaining,
+            "score_differential": situation.score_differential,
+            "quarter": situation.quarter,
+            "timeouts_remaining": situation.timeouts_remaining,
+            "opponent_defense": opponent_defense or {}
+        }
+        return f"playcall:{json.dumps(payload, sort_keys=True)}"
+
+    def _get_cached_recommendation(self, cache_key: str) -> Optional[PlayRecommendation]:
+        if not self.redis_client:
+            return None
+        try:
+            cached = self.redis_client.get(cache_key)
+            if not cached:
+                return None
+            data = json.loads(cached)
+            return self._dict_to_recommendation(data)
+        except Exception as exc:
+            self.logger.warning(f"Redis read failed: {exc}")
+            return None
+
+    def _cache_recommendation(self, cache_key: str, recommendation: PlayRecommendation) -> None:
+        if not self.redis_client:
+            return
+        try:
+            payload = self._recommendation_to_dict(recommendation)
+            self.redis_client.setex(cache_key, 300, json.dumps(payload))
+        except Exception as exc:
+            self.logger.warning(f"Redis write failed: {exc}")
+
+    def _recommendation_to_dict(self, recommendation: PlayRecommendation) -> Dict:
+        payload = asdict(recommendation)
+        payload["play_type"] = recommendation.play_type.value
+        payload["formation"] = recommendation.formation.value
+        payload["alternative_plays"] = [
+            {"play_type": play.value, "score": score}
+            for play, score in recommendation.alternative_plays
+        ]
+        return payload
+
+    def _dict_to_recommendation(self, payload: Dict) -> PlayRecommendation:
+        alternatives = [
+            (PlayType(item["play_type"]), item["score"])
+            for item in payload.get("alternative_plays", [])
+        ]
+        return PlayRecommendation(
+            play_type=PlayType(payload["play_type"]),
+            formation=Formation(payload["formation"]),
+            success_probability=payload["success_probability"],
+            expected_yards=payload["expected_yards"],
+            confidence_score=payload["confidence_score"],
+            reasoning=payload["reasoning"],
+            alternative_plays=alternatives
+        )
+
+    def _log_recommendation(self, recommendation: PlayRecommendation, situation: GameSituation) -> None:
+        if not self.db_engine or not text:
+            return
+        try:
+            payload = self._recommendation_to_dict(recommendation)
+            with self.db_engine.begin() as conn:
+                conn.execute(text(
+                    """
+                    INSERT INTO play_recommendations
+                        (timestamp, down, distance, field_position, time_remaining,
+                         score_differential, quarter, timeouts_remaining, play_type,
+                         formation, success_probability, expected_yards, confidence_score, reasoning)
+                    VALUES
+                        (:timestamp, :down, :distance, :field_position, :time_remaining,
+                         :score_differential, :quarter, :timeouts_remaining, :play_type,
+                         :formation, :success_probability, :expected_yards, :confidence_score, :reasoning)
+                    """
+                ), {
+                    "timestamp": datetime.utcnow(),
+                    "down": situation.down,
+                    "distance": situation.distance,
+                    "field_position": situation.field_position,
+                    "time_remaining": situation.time_remaining,
+                    "score_differential": situation.score_differential,
+                    "quarter": situation.quarter,
+                    "timeouts_remaining": situation.timeouts_remaining,
+                    "play_type": payload["play_type"],
+                    "formation": payload["formation"],
+                    "success_probability": payload["success_probability"],
+                    "expected_yards": payload["expected_yards"],
+                    "confidence_score": payload["confidence_score"],
+                    "reasoning": payload["reasoning"]
+                })
+        except Exception as exc:
+            self.logger.warning(f"PostgreSQL log failed: {exc}")
+
+    def _upload_recommendation(self, recommendation: PlayRecommendation, situation: GameSituation) -> None:
+        if not self.s3_client or not self.s3_bucket:
+            return
+        try:
+            payload = self._recommendation_to_dict(recommendation)
+            key = f"recommendations/{datetime.utcnow().strftime('%Y/%m/%d')}/{int(datetime.utcnow().timestamp())}.json"
+            self.s3_client.put_object(
+                Bucket=self.s3_bucket,
+                Key=key,
+                Body=json.dumps({
+                    "situation": asdict(situation),
+                    "recommendation": payload
+                })
+            )
+        except Exception as exc:
+            self.logger.warning(f"S3 upload failed: {exc}")
+
+    def _enhance_reasoning_with_llm(self, base_reasoning: str, play_type: PlayType, situation: GameSituation) -> str:
+        if not self.langchain_chain:
+            return base_reasoning
+        try:
+            response = self.langchain_chain.invoke({
+                "play_type": play_type.value,
+                "situation": asdict(situation),
+                "base_reasoning": base_reasoning
+            })
+            return response.strip()
+        except Exception as exc:
+            self.logger.warning(f"LLM reasoning failed: {exc}")
+            return base_reasoning
     
     def _get_alternatives(self, scores: Dict, best_play: PlayType) -> List[Tuple[PlayType, float]]:
         """Get alternative play recommendations"""
